@@ -1,8 +1,13 @@
+from rpi_hardware_pwm import HardwarePWM
+import RPi.GPIO as GPIO
 import smbus
 import time
-import RPi.GPIO as GPIO  # если используете GPIO для драйверов
+import threading
 
-# ---------- Настройка энкодера AS5600 ----------
+STEPS_PER_REV = 200 * 32   # 200 шагов * микрошаг 1/32
+MAX_RPM = 150
+
+# --- AS5600 ---
 AS5600_ADDR = 0x36
 ANGLE_REG = 0x0C
 bus = smbus.SMBus(1)
@@ -11,40 +16,98 @@ def read_raw_angle():
     data = bus.read_i2c_block_data(AS5600_ADDR, ANGLE_REG, 2)
     return (data[0] << 8) | data[1]
 
-def read_degrees():
-    raw = read_raw_angle()
-    return raw, (raw / 4096.0) * 360.0
 
-# ---------- Настройка шаговых двигателей ----------
-# Пример: DIR/STEP пины для двух моторов (замените на свои)
-STEP1, DIR1 = 17, 27
-STEP2, DIR2 = 22, 23
+def rpm_to_hz(rpm):
+    return rpm * STEPS_PER_REV / 60
+
+
+class Stepper:
+    def __init__(self, name, pwm_channel, dir_pin):
+        self.name = name
+        self.dir_pin = dir_pin
+        GPIO.setup(dir_pin, GPIO.OUT, initial=GPIO.HIGH)
+        self.pwm = HardwarePWM(pwm_channel=pwm_channel, hz=rpm_to_hz(1), chip=0)
+        self.running = False
+
+    def set_speed(self, rpm):
+        """rpm > 0: вперёд, rpm < 0: назад, rpm == 0: остановка"""
+        rpm = max(-MAX_RPM, min(MAX_RPM, rpm))
+        if rpm == 0:
+            if self.running:
+                self.pwm.stop()
+                self.running = False
+            return
+        GPIO.output(self.dir_pin, GPIO.HIGH if rpm > 0 else GPIO.LOW)
+        self.pwm.change_frequency(rpm_to_hz(abs(rpm)))
+        if not self.running:
+            self.pwm.start(50)
+
+            self.running = True
+
+    def close(self):
+        if self.running:
+            self.pwm.stop()
+            self.running = False
+
+
+# --- фоновое чтение энкодера ---
+stop_event = threading.Event()
+
+def encoder_worker():
+    """Читает AS5600 и печатает значение раз в 0.5 с, не мешая основному циклу."""
+    last_printed = 0.0
+    while not stop_event.is_set():
+        try:
+            raw = read_raw_angle()
+            now = time.monotonic()
+            if now - last_printed >= 0.5:
+                degrees = (raw / 4096.0) * 360.0
+                # \r + очистка строки, чтобы не засорять консоль под input()
+                print(f"\rЭнкодер: {raw:4d} ({degrees:6.2f}°)   ", end="", flush=True)
+                last_printed = now
+        except Exception as e:
+            print(f"\rОшибка энкодера: {e}   ", end="", flush=True)
+
+
+# --- инициализация ---
 GPIO.setmode(GPIO.BCM)
-GPIO.setup([STEP1, DIR1, STEP2, DIR2], GPIO.OUT)
 
-def step_motor(step_pin, delay=0.001):
-    """Один шаг двигателя"""
-    GPIO.output(step_pin, GPIO.HIGH)
-    time.sleep(delay)
-    GPIO.output(step_pin, GPIO.LOW)
-    time.sleep(delay)
+motors = {
+    1: Stepper("Двигатель 1", pwm_channel=0, dir_pin=27),   # STEP = GPIO 18
+    2: Stepper("Двигатель 2", pwm_channel=1, dir_pin=22),   # STEP = GPIO 19
+}
 
-# ---------- Главный цикл ----------
+encoder_thread = threading.Thread(target=encoder_worker, daemon=True)
+encoder_thread.start()
+
+print("Формат команды: <номер двигателя> <об/мин>, например: 1 30 или 2 -50")
+print("Отрицательное число = обратное направление, 0 = стоп, q = выход")
+
 try:
     while True:
-        # 1) Читаем угол энкодера
-        raw, deg = read_degrees()
-        print(f"Сырое: {raw}, Угол: {deg:.2f}°")
+        line = input("> ").strip()
+        if line.lower() in ("q", "quit", "exit"):
+            break
+        try:
+            num_str, rpm_str = line.split()
+            num, rpm = int(num_str), float(rpm_str)
+            motor = motors[num]
+        except (ValueError, KeyError):
+            print("Неверная команда. Пример: 1 30")
+            continue
 
-        # 2) Делаем несколько шагов моторами (пример: 10 шагов каждым)
-        for _ in range(10):
-            step_motor(STEP1)
-            step_motor(STEP2)
-
-        # 3) Небольшая пауза
-        time.sleep(0.05)
-
+        motor.set_speed(rpm)
+        if rpm == 0:
+            print(f"{motor.name}: остановлен")
+        else:
+            r = max(-MAX_RPM, min(MAX_RPM, rpm))
+            print(f"{motor.name}: {r} об/мин ({rpm_to_hz(abs(r)):.0f} Гц)")
 except KeyboardInterrupt:
-    print("Выход")
+    pass
 finally:
+    stop_event.set()
+    encoder_thread.join(timeout=1.0)
+    for m in motors.values():
+        m.close()
     GPIO.cleanup()
+
