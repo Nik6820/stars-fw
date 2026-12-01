@@ -1,0 +1,14 @@
+Found 1 device(s):
+  0:  Realtek, RTL2838UHIDIR, SN: 00000001
+
+Using device 0: Generic RTL2832U OEM
+Found Fitipower FC0012 tuner
+Exact sample rate is: 250000.000414 Hz
+Sampling at 250000 S/s.
+Tuned to 436270000 Hz.
+Tuner gain set to 19.20 dB.
+Reading samples in async mode...
+Allocating 15 zero-copy buffers
+Signal caught, exiting!
+
+User cancel, exiting...
