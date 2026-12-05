@@ -1,0 +1,8 @@
+start_utc=20261203_200121Z
+sat=alferov
+mode=iq
+freq_hz=433900000
+sample_rate=250000
+gain=40.0
+ppm=0
+cmd=rtl_sdr -d 0 -f 433900000 -p 0 -g 40.0 -s 250000 -

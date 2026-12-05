@@ -1,8 +1,0 @@
-start_utc=20261111_131658Z
-sat=iss
-mode=wav
-freq_hz=145800000
-sample_rate=48000
-gain=40.0
-ppm=0
-cmd=rtl_fm -d 0 -f 145800000 -p 0 -g 40.0 -M fm -s 24000 -r 48000 -l 0 -E dc -

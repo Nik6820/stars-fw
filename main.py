@@ -4,31 +4,30 @@
 Файлы проекта:
   main.py      - настройки, App (режимы и команды), запуск   <- этот файл
   tracker.py   - двигатели (Stepper, Axis) и расчёт орбиты (Tracker, TLE)
-  recorder.py  - запись сигнала (rtl_fm / rtl_sdr)
-  decoder.py   - отдельная программа: WAV -> картинка -> отправка по сети
+  recorder.py  - запись сырого IQ (rtl_sdr) в файл .cu8
+  decoder.py   - отдельная программа: обработка записей
 
 Предполагаем, что при запуске антенна смотрит на ИСТИННЫЙ север (az = 0) и параллельна земле (el = 0);
 местоположение вводится вручную.
 
 Спутник выбирается при запуске (меню) или аргументами:
-  --sat iss | alferov      спутник из каталога SATELLITES (ниже, в настройках)
+  --sat alferov            спутник из каталога satellites.json
   --norad N [--freq МГц]   любой другой спутник по NORAD ID
 
 Примеры:
   python3 main.py                                                    # меню выбора спутника
-  python3 main.py --sat iss --lat 55.75 --lon 37.62 --alt 150
+  python3 main.py --sat alferov --lat 55.75 --lon 37.62 --alt 150
   python3 main.py --sat alferov --lat 55.75 --lon 37.62 --alt 150 --auto
-  python3 main.py --norad 25544 --freq 145.8 --rec-mode wav          # свой спутник
+  python3 main.py --norad 25544 --freq 437.8                         # свой спутник
 
-Запись:
-  wav - rtl_fm, узкополосная FM, WAV 48 кГц (SSTV, голос)
-  iq  - rtl_sdr, сырые отсчёты .cu8 (цифровые сигналы, ручная обработка/доплер)
-Частота и режим берутся из каталога; --freq и --rec-mode их переопределяют.
+Запись: всегда сырой IQ через rtl_sdr (.cu8, 250 кГц). WAV/FM-демодуляция делается
+потом из .cu8 (например, в decoder.py).
+Частота берётся из каталога; --freq её переопределяет.
 Файлы лежат в папке recordings/ (имя начинается с ключа спутника).
-Картинку из WAV (SSTV) делает decoder.py.
 """
 
 import argparse
+import json
 import math
 import os
 import select
@@ -69,16 +68,10 @@ AUTO_MIN_MAX_EL_DEG = 30.0
 
 # SDR
 SDR_GAIN_DB = 40.0        # усиление, дБ (-1 = автоматическое)
+FREQ_MIN_MHZ, FREQ_MAX_MHZ = 420.0, 440.0   # рабочий диапазон приёма (UHF-антенна)
 
-# каталог спутников (выбор при запуске: меню или --sat <ключ>)
-#   freq_mhz - частота приёма;  rec_mode: "wav" (rtl_fm, FM) или "iq" (rtl_sdr, сырой IQ)
-SATELLITES = {
-    "iss": dict(name="МКС (ISS)", norad=25544, freq_mhz=145.800, rec_mode="wav",
-                note="SSTV/голос на 145.8; SSTV бывает только в дни событий ARISS"),
-    "alferov": dict(name="239Alferov", norad=64891, freq_mhz=436.270, rec_mode="iq",
-                    note="GFSK 9k6, телеметрия; нужна UHF-антенна, декодирование - gr-satellites"),
-}
-DEFAULT_SAT = "iss"       # если запуск без терминала и спутник не указан
+# каталог спутников лежит в satellites.json рядом с main.py (выбор при запуске: меню или --sat <ключ>)
+SATELLITES_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "satellites.json")
 
 # TLE
 TLE_MAX_AGE_WARN_DAYS = 3.0
@@ -436,55 +429,76 @@ def ask_float(prompt, lo, hi):
         print(f"Введите число от {lo} до {hi}.")
 
 
-def choose_satellite(args):
-    """Возвращает dict(name, norad, freq_mhz, rec_mode, prefix): из каталога, по --norad или из меню."""
+def load_satellites(path=SATELLITES_FILE):
+    """Читает каталог спутников из JSON: {ключ: {name, norad, freq_mhz, note}}.
+    Некорректные записи пропускаются с сообщением, остальные работают."""
+    try:
+        with open(path, encoding="utf-8") as f:
+            raw = json.load(f)
+    except FileNotFoundError:
+        print(f"Нет файла {os.path.basename(path)} - каталог пуст (можно ввести NORAD вручную).")
+        return {}
+    except (OSError, ValueError) as e:
+        sys.exit(f"Не удалось прочитать {path}: {e}")
+    catalog = {}
+    for key, s in raw.items():
+        try:
+            norad, freq = int(s["norad"]), float(s["freq_mhz"])
+            if not FREQ_MIN_MHZ <= freq <= FREQ_MAX_MHZ:
+                raise ValueError(f"частота {freq} МГц вне {FREQ_MIN_MHZ:.0f}-{FREQ_MAX_MHZ:.0f}")
+            catalog[key] = dict(name=str(s.get("name", key)), norad=norad,
+                                freq_mhz=freq, note=str(s.get("note", "")))
+        except (KeyError, TypeError, ValueError) as e:
+            print(f"!!! {os.path.basename(path)}: запись '{key}' пропущена ({e})")
+    return catalog
+
+
+def choose_satellite(args, satellites):
+    """Возвращает dict(name, norad, freq_mhz, prefix): из каталога, по --norad или из меню."""
     if args.norad is not None:
         target = dict(name=f"NORAD {args.norad}", norad=args.norad, freq_mhz=None,
-                      rec_mode="iq", prefix=f"sat{args.norad}")
+                      prefix=f"sat{args.norad}")
     else:
         key = args.sat
         if key is None:
-            keys = list(SATELLITES)
+            keys = list(satellites)
             if sys.stdin.isatty():
                 print("Выберите спутник:")
                 for i, k in enumerate(keys, 1):
-                    s = SATELLITES[k]
-                    print(f"  {i}. {s['name']}  (NORAD {s['norad']}, {s['freq_mhz']:.3f} МГц, "
-                          f"запись {s['rec_mode']}) - {s['note']}")
+                    s = satellites[k]
+                    print(f"  {i}. {s['name']}  (NORAD {s['norad']}, {s['freq_mhz']:.3f} МГц) - {s['note']}")
                 print("  0. Другой спутник (ввести NORAD ID и частоту)")
                 n = int(ask_float("Номер: ", 0, len(keys)))
                 key = keys[n - 1] if n else None
             else:
-                key = DEFAULT_SAT
+                if not keys:
+                    sys.exit("Спутник не указан, а каталог пуст (--sat, --norad или satellites.json).")
+                key = keys[0]
                 print(f"Спутник не указан - беру '{key}' (--sat или --norad, чтобы выбрать другой).")
         if key is None:          # пункт 0 меню: свой спутник
             norad = int(ask_float("NORAD ID спутника: ", 1, 999999))
-            target = dict(name=f"NORAD {norad}", norad=norad, freq_mhz=None,
-                          rec_mode="iq", prefix=f"sat{norad}")
-            mode = input("Режим записи wav/iq [iq]: ").strip().lower()
-            if mode in ("wav", "iq"):
-                target["rec_mode"] = mode
+            target = dict(name=f"NORAD {norad}", norad=norad, freq_mhz=None, prefix=f"sat{norad}")
         else:
-            target = dict(SATELLITES[key], prefix=key)
+            target = dict(satellites[key], prefix=key)
     # переопределения из командной строки
     if args.freq is not None:
         target["freq_mhz"] = args.freq
-    if args.rec_mode is not None:
-        target["rec_mode"] = args.rec_mode
     if target["freq_mhz"] is None:
-        target["freq_mhz"] = ask_float("Частота приёма, МГц: ", 0.5, 6000)
-    if not 24 <= target["freq_mhz"] <= 1766:
-        print(f"!!! {target['freq_mhz']:.3f} МГц вне диапазона обычного RTL-SDR (примерно 24-1766 МГц) - "
-              "запись, скорее всего, не получится.")
+        target["freq_mhz"] = ask_float(f"Частота приёма, МГц ({FREQ_MIN_MHZ:.0f}-{FREQ_MAX_MHZ:.0f}): ",
+                                         FREQ_MIN_MHZ, FREQ_MAX_MHZ)
+    if not FREQ_MIN_MHZ <= target["freq_mhz"] <= FREQ_MAX_MHZ:
+        sys.exit(f"Частота {target['freq_mhz']:.3f} МГц вне рабочего диапазона "
+                 f"{FREQ_MIN_MHZ:.0f}-{FREQ_MAX_MHZ:.0f} МГц.")
     return target
 
 
 def main():
+    satellites = load_satellites()
     ap = argparse.ArgumentParser(description="Слежение антенны за спутником и запись сигнала RTL-SDR")
     ap.add_argument("--lat", type=float, help="широта, ° (север +)")
     ap.add_argument("--lon", type=float, help="долгота, ° (восток +)")
     ap.add_argument("--alt", type=float, help="высота над уровнем моря, м")
-    ap.add_argument("--sat", choices=list(SATELLITES),
+    ap.add_argument("--sat", choices=list(satellites),
                     help="спутник из каталога (без --sat и --norad показывается меню)")
     ap.add_argument("--norad", type=int, help="NORAD ID любого другого спутника (вместо --sat)")
     ap.add_argument("--tle", help="файл с TLE (по умолчанию tle_<NORAD>.tle)")
@@ -492,8 +506,6 @@ def main():
     ap.add_argument("--gain", type=float, default=SDR_GAIN_DB, help="усиление RTL-SDR, дБ (-1 = авто)")
     ap.add_argument("--ppm", type=int, default=0, help="поправка частоты RTL-SDR, ppm")
     ap.add_argument("--device", type=int, default=0, help="номер RTL-SDR (если их несколько)")
-    ap.add_argument("--rec-mode", choices=["wav", "iq"],
-                    help="wav = звук FM, iq = сырой IQ (по умолчанию из каталога)")
     ap.add_argument("--rec-dir", default=REC_DIR, help="папка для записей")
     ap.add_argument("--no-rec", action="store_true", help="не записывать сигнал")
     ap.add_argument("--auto", action="store_true", help="сразу включить автоматический режим")
@@ -506,10 +518,9 @@ def main():
     if GPIO is None:
         sys.exit("Не найдены RPi.GPIO / rpi_hardware_pwm — запускайте на Raspberry Pi.")
 
-    target = choose_satellite(args)
+    target = choose_satellite(args, satellites)
     tle_path = args.tle or f"tle_{target['norad']}.tle"
-    print(f"Спутник: {target['name']} (NORAD {target['norad']}), приём {target['freq_mhz']:.4f} МГц, "
-          f"запись {target['rec_mode']}")
+    print(f"Спутник: {target['name']} (NORAD {target['norad']}), приём {target['freq_mhz']:.4f} МГц")
 
     lat = args.lat if args.lat is not None else ask_float("Широта, ° (север +): ", -90, 90)
     lon = args.lon if args.lon is not None else ask_float("Долгота, ° (восток +): ", -180, 180)
@@ -537,13 +548,12 @@ def main():
 
     recorder = None
     if not args.no_rec:
-        recorder = SdrRecorder(target["freq_mhz"] * 1e6, args.gain, args.ppm, target["rec_mode"],
+        recorder = SdrRecorder(target["freq_mhz"] * 1e6, args.gain, args.ppm,
                                args.rec_dir, args.device, prefix=target["prefix"])
-        exe = "rtl_fm" if target["rec_mode"] == "wav" else "rtl_sdr"
-        if shutil.which(exe) is None:
-            print(f"!!! не найден {exe} — запись работать не будет (sudo apt install rtl-sdr)")
+        if shutil.which("rtl_sdr") is None:
+            print("!!! не найден rtl_sdr — запись работать не будет (sudo apt install rtl-sdr)")
         else:
-            print(f"Запись: {target['freq_mhz']:.4f} МГц, режим {target['rec_mode']}, папка {args.rec_dir}/")
+            print(f"Запись IQ (.cu8): {target['freq_mhz']:.4f} МГц, папка {args.rec_dir}/")
 
     GPIO.setmode(GPIO.BCM)
     az_axis = Axis("Азимут", Stepper("Двигатель 1", **AZ_MOTOR), AZ_GEAR, AZ_INVERT, AZ_MIN_DEG, AZ_MAX_DEG)

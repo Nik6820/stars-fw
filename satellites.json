@@ -1,0 +1,26 @@
+{
+  "alferov": {
+    "name": "239Alferov",
+    "norad": 64891,
+    "freq_mhz": 436.270,
+    "note": "GFSK 9k6, телеметрия"
+  },
+ "monitor-4": {
+    "name": "Monitor-4",
+    "norad": 57182,
+    "freq_mhz": 436.080,
+    "note": "GMSK телеметрия, SSTV картинки"
+  },
+  "UmKA-1": {
+    "name": "UmKA-1",
+    "norad": 57172,
+    "freq_mhz": 437.625,
+    "note": "GFSK 9k6, телеметрия"
+  },
+  "vizard": {
+    "name": "vizard-meteo",
+    "norad": 57189,
+    "freq_mhz": 437.825,
+    "note": "GFSK 9k6, телеметрия"
+  }
+}

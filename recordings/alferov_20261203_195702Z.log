@@ -3,14 +3,11 @@ Found 1 device(s):
 
 Using device 0: Generic RTL2832U OEM
 Found Fitipower FC0012 tuner
+Exact sample rate is: 250000.000414 Hz
+Sampling at 250000 S/s.
+Tuned to 436270000 Hz.
 Tuner gain set to 19.20 dB.
-Tuned to 146052000 Hz.
-Oversampling input by: 42x.
-Oversampling output by: 1x.
-Buffer size: 8.13ms
-Exact sample rate is: 1008000.009613 Hz
-Sampling at 1008000 S/s.
-Output at 24000 Hz.
+Reading samples in async mode...
 Allocating 15 zero-copy buffers
 Signal caught, exiting!
 
