@@ -1,14 +1,15 @@
+
 {
   "alferov": {
     "name": "239Alferov",
     "norad": 64891,
-    "freq_mhz": 436.270,
+    "freq_mhz": 433.920,
     "note": "GFSK 9k6, телеметрия"
   },
  "monitor-4": {
     "name": "Monitor-4",
-    "norad": 57182,
-    "freq_mhz": 436.080,
+    "norad": 57180,
+    "freq_mhz": 435.290,
     "note": "GMSK телеметрия, SSTV картинки"
   },
   "UmKA-1": {

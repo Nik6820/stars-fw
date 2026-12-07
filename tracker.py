@@ -1,9 +1,10 @@
-
 """
 Железо и астрономия.
 
   Stepper  - один шаговый двигатель (аппаратный ШИМ + пин направления)
   Axis     - одна ось антенны (градусы, редуктор, профиль скорости, пределы)
+  Switch   - концевик на GPIO (с защитой от дребезга)
+  AxisHoming - автокалибровка оси по концевику (конечный автомат)
   Tracker  - где сейчас спутник и когда ближайшие пролёты (skyfield)
   TLE      - parse_tle / download_tle / load_sat
 
@@ -96,8 +97,9 @@ class Stepper:
 
 class Axis:
 
-    def __init__(self, name, stepper, gear, invert, lo, hi):
+    def __init__(self, name, stepper, gear, invert, lo, hi, start=0.0):
         self.name, self.stepper, self.gear = name, stepper, gear
+        self.start = start                          # угол оси в момент запуска, ° (после калибровки - по концевику)
         self.sign = -1 if invert else 1
         self.lo, self.hi = lo, hi
         self.deg_per_step = 360.0 / (STEPS_PER_REV * gear)
@@ -106,8 +108,17 @@ class Axis:
         self.v_cmd = 0.0                            # текущая заданная скорость, °/с
 
     @property
-    def pos(self):
+    def raw(self):
+        # угол, пройденный с момента запуска программы (без привязки к концевику)
         return self.sign * self.stepper.steps * self.deg_per_step
+
+    @property
+    def pos(self):
+        return self.start + self.raw
+
+    def calibrate_raw(self, raw_ref, ref_deg):
+        # привязка: когда raw был равен raw_ref, ось стояла ровно в ref_deg
+        self.start = ref_deg - raw_ref
 
     def update(self, dt, target=None, v_target=0.0):
         # target=None => просто плавно остановиться.
@@ -124,7 +135,11 @@ class Axis:
         # не вылезать за механические пределы: тормозим заранее
         v_des = min(v_des, math.sqrt(self.acc * max(0.0, self.hi - self.pos)))
         v_des = max(v_des, -math.sqrt(self.acc * max(0.0, self.pos - self.lo)))
-        # ограничение ускорения
+        self.drive(v_des, dt)
+
+    def drive(self, v_des, dt):
+        # выставить скорость с ограничением ускорения БЕЗ проверки пределов (нужно при калибровке,
+        # когда положение оси ещё неизвестно). Заодно обновляет счётчик шагов до "сейчас".
         dv = self.acc * dt
         self.v_cmd += max(-dv, min(dv, v_des - self.v_cmd))
         self.stepper.set_speed(self.sign * self.v_cmd / 6.0 * self.gear)
@@ -132,6 +147,155 @@ class Axis:
     def stop(self):
         self.v_cmd = 0.0
         self.stepper.set_speed(0)
+
+
+# ---------------------------------------------------------------- концевики
+
+class Switch:
+    """Концевик на GPIO (номер BCM). Сигнал только 3.3 В!
+
+    active_high=False: при срабатывании датчик замыкает пин на GND (включается подтяжка к 3.3 В);
+    active_high=True:  при срабатывании датчик подаёт на пин 3.3 В (включается подтяжка к GND).
+    update() вызывать регулярно: состояние меняется только после DEBOUNCE одинаковых отсчётов подряд."""
+
+    DEBOUNCE = 2
+
+    def __init__(self, name, pin, active_high=False):
+        if GPIO is None:
+            raise RuntimeError("RPi.GPIO не найден: концевики работают только на Raspberry Pi")
+        self.name, self.pin, self.active_high = name, pin, active_high
+        GPIO.setup(pin, GPIO.IN, pull_up_down=GPIO.PUD_DOWN if active_high else GPIO.PUD_UP)
+        self.state = self._read()
+        self._cnt = 0
+
+    def _read(self):
+        return (GPIO.input(self.pin) == GPIO.HIGH) == self.active_high
+
+    def refresh(self):
+        # мгновенно прочитать актуальное состояние (до этого update() мог не вызываться давно)
+        self.state, self._cnt = self._read(), 0
+        return self.state
+
+    def update(self):
+        r = self._read()
+        if r == self.state:
+            self._cnt = 0
+        else:
+            self._cnt += 1
+            if self._cnt >= self.DEBOUNCE:
+                self.state, self._cnt = r, 0
+        return self.state
+
+
+class AxisHoming:
+    """Автокалибровка одной оси по концевику. step(dt) вызывать часто (каждые ~0.05 с).
+
+    Фазы:
+      seek  - едем по заданным проходам sweeps, пока концевик не сработает
+      clear - съезжаем с зоны концевика в сторону -d, пока не отойдём на clear_deg
+      fine  - медленно заходим на концевик со стороны d; запоминаем положение при включении
+              и при выключении датчика. Центр зоны (среднее) = ref_deg. Заход всегда с одной
+              стороны и медленно, поэтому повторяемость не зависит от люфта и скорости.
+      goto  - положение оси известно: плавно встаём в центр зоны
+    sweeps = [(направление, макс. путь в °), ...]; направление первого прохода (+1/-1) -
+    это и направление точного захода d. Позиционные пределы оси при калибровке не действуют
+    (положение ещё неизвестно), поэтому путь поиска ограничен самими проходами."""
+
+    PHASE_RU = dict(seek="поиск концевика", clear="съезд с концевика", fine="точный заход",
+                    goto="выход в исходную точку", done="готово", failed="ОШИБКА")
+
+    def __init__(self, key, axis, switch, ref_deg, sweeps, v_fast, v_fine, clear_deg, zone_max_deg):
+        self.key, self.axis, self.sw, self.ref = key, axis, switch, ref_deg
+        self.sweeps = list(sweeps)
+        self.d = 1 if self.sweeps[0][0] > 0 else -1
+        self.v_fast = min(v_fast, 0.9 * axis.vmax)
+        self.v_fine = min(v_fine, self.v_fast)
+        self.clear_deg, self.zone_max = clear_deg, zone_max_deg
+        self.phase = "seek"
+        self.error = None
+        self.note = None
+        self.i = 0                    # номер текущего прохода
+        switch.refresh()              # состояние датчика на момент старта, а не устаревшее
+        self.mark = axis.raw          # где начался текущий этап (для подсчёта пройденного пути)
+        self.last_active = None
+        self.raw_on = self.raw_off = None
+
+    @property
+    def finished(self):
+        return self.phase in ("done", "failed")
+
+    def describe(self):
+        s = f"{self.axis.name}: {self.PHASE_RU[self.phase]}"
+        if self.phase in ("seek", "clear", "fine"):
+            s += f", датчик {'ВКЛ' if self.sw.state else 'выкл'}"
+        else:
+            s += f", угол {self.axis.pos:.1f}°"
+        return s
+
+    def _fail(self, msg):
+        self.phase, self.error = "failed", msg
+        self.axis.stop()
+
+    def step(self, dt):
+        ax, d = self.axis, self.d
+        if self.finished:
+            return True
+        if self.phase == "goto":
+            ax.update(dt, self.ref)
+            if abs(self.ref - ax.pos) < 0.05:
+                ax.stop()
+                self.phase = "done"
+            return self.finished
+
+        if self.phase == "seek":
+            v = (1 if self.sweeps[self.i][0] > 0 else -1) * self.v_fast
+        elif self.phase == "clear":
+            v = -d * self.v_fast
+        else:
+            v = d * self.v_fine
+        ax.drive(v, dt)               # сначала скорость (обновляет счётчик шагов), потом чтение датчика
+        raw, active = ax.raw, self.sw.update()
+
+        if self.phase == "seek":
+            if active:
+                self.phase, self.last_active, self.mark = "clear", raw, raw
+            elif abs(raw - self.mark) >= self.sweeps[self.i][1]:
+                self.i += 1
+                if self.i >= len(self.sweeps):
+                    self._fail("концевик не сработал за весь проход - проверьте датчик и проводку")
+                else:
+                    self.mark = raw
+
+        elif self.phase == "clear":
+            if active:
+                self.last_active = raw     # к концу съезда тут край зоны со стороны -d
+                if abs(raw - self.mark) > self.clear_deg + self.zone_max + 5:
+                    self._fail("датчик включён слишком долго (зона шире HOME_ZONE_MAX_DEG или датчик залип)")
+            elif (self.last_active - raw) * d >= self.clear_deg:
+                self.phase, self.mark = "fine", raw
+
+        elif self.phase == "fine":
+            if self.raw_on is None:
+                if active:
+                    self.raw_on = raw
+                elif (raw - self.mark) * d > self.clear_deg + self.zone_max + 10:
+                    self._fail("при точном заходе датчик не сработал - проверьте крепление датчика")
+            elif not active:
+                self.raw_off = raw
+                self._finish()
+            elif (raw - self.raw_on) * d >= self.zone_max:
+                self._finish()             # второго фронта нет: берём только первый
+
+        return self.finished
+
+    def _finish(self):
+        if self.raw_off is None:
+            center = self.raw_on
+            self.note = "датчик не выключился - привязка по первому фронту, а не по центру зоны"
+        else:
+            center = 0.5 * (self.raw_on + self.raw_off)
+        self.axis.calibrate_raw(center, self.ref)
+        self.phase = "goto"
 
 
 # ---------------------------------------------------------------- TLE

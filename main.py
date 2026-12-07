@@ -7,8 +7,10 @@
   recorder.py  - запись сырого IQ (rtl_sdr) в файл .cu8
   decoder.py   - отдельная программа: обработка записей
 
-Предполагаем, что при запуске антенна смотрит на ИСТИННЫЙ север (az = 0) и параллельна земле (el = 0);
-местоположение вводится вручную.
+Исходное положение антенны: ИСТИННЫЙ север (az = 0) и вертикально вверх (el = 90).
+Два концевика (один на севере, второй на вертикали) позволяют антенне найти его самой:
+команда cal (или запуск с --cal). Без калибровки программа считает, что при запуске антенна
+уже стоит в исходном положении. Местоположение вводится вручную.
 
 Спутник выбирается при запуске (меню) или аргументами:
   --sat alferov            спутник из каталога satellites.json
@@ -18,6 +20,7 @@
   python3 main.py                                                    # меню выбора спутника
   python3 main.py --sat alferov --lat 55.75 --lon 37.62 --alt 150
   python3 main.py --sat alferov --lat 55.75 --lon 37.62 --alt 150 --auto
+  python3 main.py --sat alferov --lat 55.75 --lon 37.62 --alt 150 --cal --auto   # сначала калибровка
   python3 main.py --norad 25544 --freq 437.8                         # свой спутник
 
 Запись: всегда сырой IQ через rtl_sdr (.cu8, 250 кГц). WAV/FM-демодуляция делается
@@ -38,7 +41,7 @@ import time
 from skyfield.api import load, wgs84
 
 from recorder import SdrRecorder, REC_DIR
-from tracker import (GPIO, Stepper, Axis, Tracker, MIN_ELEVATION_DEG,
+from tracker import (GPIO, Stepper, Axis, Switch, AxisHoming, Tracker, MIN_ELEVATION_DEG,
                      wrap180, download_tle, load_sat)
 
 
@@ -53,11 +56,34 @@ EL_MOTOR = dict(pwm_channel=1, dir_pin=22)   # двигатель 2 = угол �
 AZ_GEAR = 60.0    # оборотов вала двигателя на 1 оборот антенны по азимуту
 EL_GEAR = 60.0    # то же по углу места
 AZ_INVERT = False   # True, если при "az растёт" антенна едет против часовой
-EL_INVERT = True   # True, если при "el растёт" антенна опускается
+EL_INVERT = False   # True, если при "el растёт" антенна опускается
 
 # допустимый диапазон углов в градусах
 AZ_MIN_DEG, AZ_MAX_DEG = -360.0, 360.0
 EL_MIN_DEG, EL_MAX_DEG = 0.0, 180.0
+
+# исходное положение: север / вертикально вверх. Это же угол, который соответствует
+# центру зоны срабатывания концевика; его же считаем положением при старте без калибровки
+AZ_HOME_DEG = 0.0
+EL_HOME_DEG = 90.0
+
+# концевики (номера BCM, только 3.3 В!). active_high=False: датчик при срабатывании замыкает пин на GND
+AZ_SWITCH = dict(name="Концевик «север»", pin=5, active_high=True)
+EL_SWITCH = dict(name="Концевик «вертикаль»", pin=6, active_high=True)
+
+# калибровка: проходы поиска [(направление, макс. путь в °), ...].
+# Направление ПЕРВОГО прохода = направление точного захода на концевик (повторяемость).
+# Азимут: один полный оборот с запасом (концевик срабатывает раз за оборот).
+# Высота: сначала вверх по углу на 100°, затем обратно на 200°. ВНИМАНИЕ: положение при поиске неизвестно,
+# программные пределы не действуют - перед первой калибровкой не оставляйте антенну у механического упора
+# с той стороны, куда идёт первый проход (при необходимости поменяйте порядок).
+AZ_HOME_SWEEPS = [(+1, 370.0)]
+EL_HOME_SWEEPS = [(+1, 100.0), (-1, 200.0)]
+HOME_FAST_DEG_S = 1.0     # скорость поиска, °/с (не выше 0.9 от предела оси)
+HOME_FINE_DEG_S = 0.25    # скорость точного захода, °/с
+HOME_CLEAR_DEG = 3.0      # на сколько отъезжать от зоны перед точным заходом, °
+HOME_ZONE_MAX_DEG = 10.0  # максимальная ожидаемая ширина зоны срабатывания, °
+CAL_DT = 0.05             # период цикла управления во время калибровки, с
 
 # наведение
 CONTROL_DT = 0.1          # период цикла управления, с
@@ -89,11 +115,12 @@ def fmt_dur(sec):
 
 HELP = """Команды (Enter — начать сопровождение):
   Enter / t   начать сопровождение спутника и запись (если он над горизонтом)
-  s           остановить сопровождение и запись (антенна остаётся на месте)
+  s           остановить сопровождение и запись (антенна остаётся на месте); прерывает калибровку
   auto        вкл/выкл АВТОМАТ: сама выставляет антенну, сопровождает и пишет каждый хороший пролёт
   pre         заранее выставить антенну в точку появления спутника в ближайшем пролёте
   n           список ближайших пролётов
-  home        вернуть антенну на север / параллельно земле
+  home        вернуть антенну на север / вертикально вверх
+  cal [az|el] автокалибровка по концевикам: антенна сама находит север и вертикаль
   goto AZ EL  навести антенну в заданную точку (для калибровки), напр.: goto 90 20
   rec         вкл/выкл запись вручную (без сопровождения)
   u           скачать свежий TLE
@@ -102,14 +129,14 @@ HELP = """Команды (Enter — начать сопровождение):
 
 class App:
     def __init__(self, tracker, az_axis, el_axis, tle_path, norad, recorder=None,
-                 auto_min_el=AUTO_MIN_MAX_EL_DEG):
+                 auto_min_el=AUTO_MIN_MAX_EL_DEG, az_switch=None, el_switch=None):
         self.tr, self.az, self.el, self.tle_path = tracker, az_axis, el_axis, tle_path
         self.norad = norad
         self.rec = recorder
         self.auto_min_el = auto_min_el
         self.auto = False
         self.mode = "idle"
-        self.goal = (0.0, 0.0)
+        self.goal = (AZ_HOME_DEG, EL_HOME_DEG)
         self.prev_az = 0.0
         self.locked = False
         self.quit_when_done = False
@@ -117,6 +144,11 @@ class App:
         self.was_visible = None
         self.passes = []
         self.t_print = 0.0
+        self.az_sw, self.el_sw = az_switch, el_switch
+        self.homers = []
+        self.cal_ok = set()          # оси, откалиброванные по концевику ('az', 'el')
+        self.auto_after_cal = False
+        self._warned_cal = False
 
     # запись
     def rec_start(self):
@@ -175,7 +207,76 @@ class App:
         self.rec_stop()
         self.mode, self.goal, self.quit_when_done = "goto", (az, el), quit_after
 
+    # калибровка по концевикам
+    @property
+    def calibrated(self):
+        return {"az", "el"} <= self.cal_ok
+
+    def warn_uncalibrated(self):
+        if self.calibrated or self._warned_cal:
+            return
+        self._warned_cal = True
+        print("!!! Антенна не откалибрована (команда 'cal'): считаю, что при запуске она стояла "
+              "на север и вертикально вверх.")
+
+    def calibrate(self, which="all"):
+        if self.az_sw is None or self.el_sw is None:
+            print("Концевики не подключены в программе.")
+            return
+        if self.mode == "track":
+            self.stop_tracking()
+        self.rec_stop()
+        if self.auto:
+            self.auto = False
+            print("Автоматический режим выключен на время калибровки.")
+        self.homers = []
+        if which in ("all", "az"):
+            self.homers.append(AxisHoming("az", self.az, self.az_sw, AZ_HOME_DEG, AZ_HOME_SWEEPS,
+                                          HOME_FAST_DEG_S, HOME_FINE_DEG_S, HOME_CLEAR_DEG, HOME_ZONE_MAX_DEG))
+        if which in ("all", "el"):
+            self.homers.append(AxisHoming("el", self.el, self.el_sw, EL_HOME_DEG, EL_HOME_SWEEPS,
+                                          HOME_FAST_DEG_S, HOME_FINE_DEG_S, HOME_CLEAR_DEG, HOME_ZONE_MAX_DEG))
+        for h in self.homers:
+            self.cal_ok.discard(h.key)
+        self.mode, self.t_print = "calibrate", 0.0
+        print("Калибровка по концевикам запущена (s — прервать, Ctrl+C — аварийный выход).")
+
+    def abort_calibration(self):
+        for h in self.homers:
+            h.axis.stop()
+        self.mode = "idle"
+        self.auto_after_cal = False
+        print("Калибровка прервана. Положение осей не определено — выполните 'cal' заново.")
+
+    def _calibration_step(self, dt):
+        for h in self.homers:
+            h.step(dt)
+            if h.phase == "done":
+                self.cal_ok.add(h.key)
+                if h.note:
+                    print(f"!!! {h.axis.name}: {h.note}")
+        failed = [h for h in self.homers if h.phase == "failed"]
+        if failed:
+            for h in self.homers:
+                h.axis.stop()
+            for h in failed:
+                print(f"!!! Калибровка не удалась ({h.axis.name}): {h.error}")
+            self.mode, self.auto_after_cal = "idle", False
+            print("Антенна остановлена. Исправьте причину и выполните 'cal' ещё раз.")
+            return
+        if all(h.phase == "done" for h in self.homers):
+            self.mode = "idle"
+            print(f"Калибровка завершена: az {self.az.pos:.2f}°, el {self.el.pos:.2f}°.")
+            if self.auto_after_cal:
+                self.auto_after_cal = False
+                self.toggle_auto()
+            return
+        if time.monotonic() - self.t_print >= 2.0:
+            self.t_print = time.monotonic()
+            print("[cal] " + " | ".join(h.describe() for h in self.homers))
+
     def start_tracking(self):
+        self.warn_uncalibrated()
         now = self.tr.ts.now()
         alt, az, rng, _, _ = self.tr.look(now)
         if alt < MIN_ELEVATION_DEG:
@@ -207,6 +308,7 @@ class App:
         if p["rise"].tt <= self.tr.ts.now().tt:
             print("Спутник уже над горизонтом — нажмите Enter для сопровождения.")
             return
+        self.warn_uncalibrated()
         az0, viol = self.tr.plan_az_branch(p["rise"], p["set"], self.az.pos)
         el0 = max(EL_MIN_DEG, MIN_ELEVATION_DEG)
         print(f"Антенна выставляется в точку появления: az {az0:.1f}°, el {el0:.1f}°. "
@@ -255,6 +357,16 @@ class App:
 
     def handle(self, line):
         cmd = line.strip().lower()
+        if self.mode == "calibrate":
+            if cmd in ("s", "stop"):
+                self.abort_calibration()
+            elif cmd in ("h", "help", "?"):
+                print(HELP)
+            elif cmd in ("n", "next", "passes"):
+                self.print_next(5)
+            else:
+                print("Идёт калибровка — доступны только s (прервать), n и h. Ctrl+C — аварийный выход.")
+            return
         if cmd in ("", "t", "track"):
             self.start_tracking()
         elif cmd in ("s", "stop"):
@@ -271,7 +383,7 @@ class App:
             self.print_next(5)
         elif cmd == "home":
             self.auto = False
-            self.goto(0.0, 0.0)
+            self.goto(AZ_HOME_DEG, EL_HOME_DEG)
             print("Возврат в исходное положение (автомат выключен).")
         elif cmd.startswith("goto"):
             try:
@@ -281,13 +393,20 @@ class App:
                 print(f"Наведение в az {self.goal[0]:.1f}°, el {self.goal[1]:.1f}° (автомат выключен).")
             except ValueError:
                 print("Формат: goto <азимут°> <высота°>")
+        elif cmd.startswith("cal"):
+            parts = cmd.split()
+            which = parts[1] if len(parts) > 1 else "all"
+            if parts[0] in ("cal", "calibrate") and len(parts) <= 2 and which in ("all", "az", "el"):
+                self.calibrate(which)
+            else:
+                print("Формат: cal [az|el]")
         elif cmd == "rec":
             self.toggle_rec()
         elif cmd in ("u", "update"):
             self.update_tle()
         elif cmd in ("q", "quit", "exit"):
             self.auto = False
-            self.goto(0.0, 0.0, quit_after=True)
+            self.goto(AZ_HOME_DEG, EL_HOME_DEG, quit_after=True)
             print("Возвращаю антенну в исходное положение и выхожу...")
         elif cmd in ("h", "help", "?"):
             print(HELP)
@@ -298,6 +417,10 @@ class App:
     def control_step(self, dt):
         if self.rec:
             self.rec.check()
+
+        if self.mode == "calibrate":      # расчёт орбиты на это время не нужен
+            self._calibration_step(dt)
+            return
 
         now = self.tr.ts.now()
         alt, az, rng, az_rate, el_rate = self.tr.look(now)
@@ -399,7 +522,8 @@ class App:
     def run(self):
         last = time.monotonic()
         while not self.done:
-            timeout = max(0.0, CONTROL_DT - (time.monotonic() - last))
+            period = CAL_DT if self.mode == "calibrate" else CONTROL_DT
+            timeout = max(0.0, period - (time.monotonic() - last))
             ready, _, _ = select.select([sys.stdin], [], [], timeout)
             if ready:
                 line = sys.stdin.readline()
@@ -411,7 +535,7 @@ class App:
                 else:
                     self.handle(line)
             now = time.monotonic()
-            if now - last >= CONTROL_DT:
+            if now - last >= period:
                 dt, last = now - last, now
                 self.control_step(min(dt, 0.5))
 
@@ -509,6 +633,7 @@ def main():
     ap.add_argument("--rec-dir", default=REC_DIR, help="папка для записей")
     ap.add_argument("--no-rec", action="store_true", help="не записывать сигнал")
     ap.add_argument("--auto", action="store_true", help="сразу включить автоматический режим")
+    ap.add_argument("--cal", action="store_true", help="сразу после запуска откалибровать антенну по концевикам")
     ap.add_argument("--auto-min-el", type=float, default=AUTO_MIN_MAX_EL_DEG,
                     help="автомат берёт пролёты с макс. высотой не ниже, ° (по умолчанию 30)")
     args = ap.parse_args()
@@ -556,19 +681,26 @@ def main():
             print(f"Запись IQ (.cu8): {target['freq_mhz']:.4f} МГц, папка {args.rec_dir}/")
 
     GPIO.setmode(GPIO.BCM)
-    az_axis = Axis("Азимут", Stepper("Двигатель 1", **AZ_MOTOR), AZ_GEAR, AZ_INVERT, AZ_MIN_DEG, AZ_MAX_DEG)
-    el_axis = Axis("Высота", Stepper("Двигатель 2", **EL_MOTOR), EL_GEAR, EL_INVERT, EL_MIN_DEG, EL_MAX_DEG)
+    az_axis = Axis("Азимут", Stepper("Двигатель 1", **AZ_MOTOR), AZ_GEAR, AZ_INVERT,
+                   AZ_MIN_DEG, AZ_MAX_DEG, AZ_HOME_DEG)
+    el_axis = Axis("Высота", Stepper("Двигатель 2", **EL_MOTOR), EL_GEAR, EL_INVERT,
+                   EL_MIN_DEG, EL_MAX_DEG, EL_HOME_DEG)
+    az_switch, el_switch = Switch(**AZ_SWITCH), Switch(**EL_SWITCH)
 
     app = App(Tracker(ts, sat, observer, AZ_MIN_DEG, AZ_MAX_DEG), az_axis, el_axis,
-              tle_path, target["norad"], recorder, args.auto_min_el)
+              tle_path, target["norad"], recorder, args.auto_min_el, az_switch, el_switch)
     try:
         print("Расчёт пролётов...")
         app.refresh_passes()
         print("Ближайшие пролёты:")
         app.print_next(3)
-        print("\nПредполагается: антенна на истинный север (az 0°), параллельно земле (el 0°).")
+        print("\nИсходное положение: истинный север (az 0°), вертикально вверх (el 90°). "
+              "Без команды 'cal' считается, что антенна уже стоит там.")
         print(HELP)
-        if args.auto:
+        if args.cal:
+            app.auto_after_cal = args.auto
+            app.calibrate()
+        elif args.auto:
             app.toggle_auto()
         app.run()
     except KeyboardInterrupt:
@@ -579,7 +711,7 @@ def main():
         az_axis.stop()
         el_axis.stop()
         print(f"Последнее положение антенны: az {az_axis.pos:.1f}°, el {el_axis.pos:.1f}° "
-              f"(при следующем запуске она должна стоять на севере, el 0°!)")
+              f"(при следующем запуске выполните 'cal' или поставьте её на север и вертикально вверх!)")
         GPIO.cleanup()
 
 
