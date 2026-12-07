@@ -6,11 +6,17 @@
   tracker.py   - двигатели (Stepper, Axis) и расчёт орбиты (Tracker, TLE)
   recorder.py  - запись сырого IQ (rtl_sdr) в файл .cu8
   decoder.py   - отдельная программа: обработка записей
+  cc1101_decoder.py - расшифровка СВОЕГО сигнала (Pico + CC1101) в параллельном потоке
 
 Исходное положение антенны: ИСТИННЫЙ север (az = 0) и вертикально вверх (el = 90).
 Два концевика (один на севере, второй на вертикали) позволяют антенне найти его самой:
 команда cal (или запуск с --cal). Без калибровки программа считает, что при запуске антенна
 уже стоит в исходном положении. Местоположение вводится вручную.
+
+РЕЖИМЫ (выбираются при запуске в меню или аргументами):
+  спутник      - слежение антенны за спутником + запись IQ (как раньше)
+  свой сигнал  - --own: приём 433.92 МГц от Pico + CC1101 и расшифровка сообщений "на лету"
+                 (параллельно с остальной программой; антенну можно наводить вручную: goto/cal/home)
 
 Спутник выбирается при запуске (меню) или аргументами:
   --sat alferov            спутник из каталога satellites.json
@@ -22,6 +28,8 @@
   python3 main.py --sat alferov --lat 55.75 --lon 37.62 --alt 150 --auto
   python3 main.py --sat alferov --lat 55.75 --lon 37.62 --alt 150 --cal --auto   # сначала калибровка
   python3 main.py --norad 25544 --freq 437.8                         # свой спутник
+  python3 main.py --own                                              # принять и расшифровать свой сигнал
+  python3 main.py --own --save-iq --cal                              # то же + писать IQ + калибровка антенны
 
 Запись: всегда сырой IQ через rtl_sdr (.cu8, 250 кГц). WAV/FM-демодуляция делается
 потом из .cu8 (например, в decoder.py).
@@ -37,10 +45,12 @@ import select
 import shutil
 import sys
 import time
+from collections import deque
 
 from skyfield.api import load, wgs84
 
 from recorder import SdrRecorder, REC_DIR
+from cc1101_decoder import LiveDecoder, OWN_FREQ_MHZ
 from tracker import (GPIO, Stepper, Axis, Switch, AxisHoming, Tracker, MIN_ELEVATION_DEG,
                      wrap180, download_tle, load_sat)
 
@@ -93,7 +103,8 @@ LOCK_ERROR_DEG = 1.0      # ошибка наведения, считающая�
 AUTO_MIN_MAX_EL_DEG = 30.0
 
 # SDR
-SDR_GAIN_DB = 40.0        # усиление, дБ (-1 = автоматическое)
+SDR_GAIN_DB = 40.0        # усиление спутникового режима, дБ (-1 = автоматическое)
+OWN_GAIN_DB = 30.0        # усиление режима "свой сигнал" (передатчик рядом - меньше, чтобы не перегружать)
 FREQ_MIN_MHZ, FREQ_MAX_MHZ = 420.0, 440.0   # рабочий диапазон приёма (UHF-антенна)
 
 # каталог спутников лежит в satellites.json рядом с main.py (выбор при запуске: меню или --sat <ключ>)
@@ -540,6 +551,135 @@ class App:
                 self.control_step(min(dt, 0.5))
 
 
+HELP_OWN = """Режим "свой сигнал" - команды:
+  Enter / rx  запустить приём и расшифровку (запускается сам при старте)
+  s           остановить приём
+  last        последние принятые сообщения
+  goto AZ EL  навести антенну вручную (приём продолжается)
+  home        вернуть антенну на север / вертикально вверх
+  cal [az|el] автокалибровка по концевикам
+  q           выход (если антенну двигали - сначала вернуть в исходное положение)
+  h           справка"""
+
+
+class OwnApp(App):
+    """Режим "свой сигнал": SDR -> LiveDecoder (отдельный поток) + ручное наведение антенны.
+    Расшифровка идёт в своём потоке и не зависит от цикла управления двигателями."""
+
+    def __init__(self, az_axis, el_axis, recorder, decoder, az_switch=None, el_switch=None):
+        super().__init__(None, az_axis, el_axis, None, None, recorder,
+                         az_switch=az_switch, el_switch=el_switch)
+        self.dec = decoder
+        self.dec.on_message = self.messages_add
+        self.messages = deque(maxlen=20)
+        self.moved = False
+        self.t_stat = time.monotonic()
+
+    # внутренние вызовы базового App (goto, calibrate) не должны трогать приём
+    def rec_start(self):
+        pass
+
+    def rec_stop(self):
+        pass
+
+    def messages_add(self, info):
+        self.messages.append(info)
+
+    def rx_start(self):
+        if self.dec.active:
+            print("Приём уже идёт.")
+            return
+        self.dec.start()                # сначала декодер, потом поток IQ
+        if not self.rec.start():
+            self.dec.stop()
+            return
+        print("Приём и расшифровка запущены (433.92 МГц). Жду сообщений...")
+
+    def rx_stop(self):
+        self.rec.stop()
+        self.dec.stop()
+
+    def goto(self, az, el, quit_after=False):
+        az = min(max(az, AZ_MIN_DEG), AZ_MAX_DEG)
+        el = min(max(el, EL_MIN_DEG), EL_MAX_DEG)
+        self.mode, self.goal, self.quit_when_done = "goto", (az, el), quit_after
+        self.moved = True
+
+    def handle(self, line):
+        cmd = line.strip().lower()
+        if self.mode == "calibrate":
+            if cmd in ("s", "stop"):
+                self.abort_calibration()
+            elif cmd in ("h", "help", "?"):
+                print(HELP_OWN)
+            else:
+                print("Идёт калибровка - доступны только s (прервать) и h. Ctrl+C - аварийный выход.")
+            return
+        if cmd in ("", "rx", "r"):
+            self.rx_start()
+        elif cmd in ("s", "stop"):
+            self.rx_stop()
+        elif cmd in ("last", "l"):
+            if not self.messages:
+                print("Сообщений пока нет.")
+            for m in self.messages:
+                print(f"  [{time.strftime('%H:%M:%S', time.localtime(m['t']))}] id={m['id']}: {m['text']}")
+        elif cmd == "home":
+            self.goto(AZ_HOME_DEG, EL_HOME_DEG)
+            print("Возврат в исходное положение.")
+        elif cmd.startswith("goto"):
+            try:
+                _, a, e = cmd.split()
+                self.goto(float(a), float(e))
+                print(f"Наведение в az {self.goal[0]:.1f}°, el {self.goal[1]:.1f}°.")
+            except ValueError:
+                print("Формат: goto <азимут°> <высота°>")
+        elif cmd.startswith("cal"):
+            parts = cmd.split()
+            which = parts[1] if len(parts) > 1 else "all"
+            if parts[0] in ("cal", "calibrate") and len(parts) <= 2 and which in ("all", "az", "el"):
+                self.calibrate(which)
+            else:
+                print("Формат: cal [az|el]")
+        elif cmd in ("q", "quit", "exit"):
+            if self.moved:
+                self.goto(AZ_HOME_DEG, EL_HOME_DEG, quit_after=True)
+                print("Возвращаю антенну в исходное положение и выхожу...")
+            else:
+                self.done = True
+        elif cmd in ("h", "help", "?"):
+            print(HELP_OWN)
+        else:
+            print("Неизвестная команда. h - справка.")
+
+    def control_step(self, dt):
+        if self.rec:
+            self.rec.check()
+            if self.dec.active and not self.rec.active:
+                self.dec.stop()         # rtl_sdr завершился сам - гасим и декодер
+        if self.mode == "calibrate":
+            self._calibration_step(dt)
+            return
+        if self.mode == "goto":
+            gaz, gel = self.goal
+            self.az.update(dt, gaz)
+            self.el.update(dt, gel)
+            if abs(gaz - self.az.pos) < 0.05 and abs(gel - self.el.pos) < 0.05:
+                self.az.stop()
+                self.el.stop()
+                self.mode = "idle"
+                print(f"Антенна в точке: az {self.az.pos:.2f}°, el {self.el.pos:.2f}°.")
+                if self.quit_when_done:
+                    self.done = True
+            return
+        self.az.update(dt)
+        self.el.update(dt)
+        if self.dec.active and time.monotonic() - self.t_stat >= 30.0:
+            self.t_stat = time.monotonic()
+            drop = f", пропущено блоков {self.dec.dropped} (декодер не успевает!)" if self.dec.dropped else ""
+            print(f"[rx] принято сообщений: {self.dec.count}, принято {self.rec.bytes_written / 1e6:.0f} МБ IQ{drop}")
+
+
 # ================================================================ ЗАПУСК
 
 def ask_float(prompt, lo, hi):
@@ -616,6 +756,66 @@ def choose_satellite(args, satellites):
     return target
 
 
+def choose_mode(args):
+    """'own' - принимать и расшифровывать свой сигнал, 'sat' - следить за спутником."""
+    if args.own:
+        return "own"
+    if args.sat or args.norad is not None or not sys.stdin.isatty():
+        return "sat"
+    print("Режим работы:")
+    print("  1. Слежение за спутником и запись сигнала")
+    print(f"  2. Приём и расшифровка своего сигнала (Pico + CC1101, {OWN_FREQ_MHZ:.2f} МГц)")
+    return "own" if int(ask_float("Номер: ", 1, 2)) == 2 else "sat"
+
+
+def make_axes():
+    GPIO.setmode(GPIO.BCM)
+    az_axis = Axis("Азимут", Stepper("Двигатель 1", **AZ_MOTOR), AZ_GEAR, AZ_INVERT,
+                   AZ_MIN_DEG, AZ_MAX_DEG, AZ_HOME_DEG)
+    el_axis = Axis("Высота", Stepper("Двигатель 2", **EL_MOTOR), EL_GEAR, EL_INVERT,
+                   EL_MIN_DEG, EL_MAX_DEG, EL_HOME_DEG)
+    return az_axis, el_axis, Switch(**AZ_SWITCH), Switch(**EL_SWITCH)
+
+
+def run_own(args):
+    freq = args.freq if args.freq is not None else OWN_FREQ_MHZ
+    if not FREQ_MIN_MHZ <= freq <= FREQ_MAX_MHZ:
+        sys.exit(f"Частота {freq:.3f} МГц вне рабочего диапазона {FREQ_MIN_MHZ:.0f}-{FREQ_MAX_MHZ:.0f} МГц.")
+    if shutil.which("rtl_sdr") is None:
+        sys.exit("Не найден rtl_sdr (sudo apt install rtl-sdr).")
+    gain = args.gain if args.gain is not None else OWN_GAIN_DB
+    os.makedirs(args.rec_dir, exist_ok=True)
+
+    recorder = SdrRecorder(freq * 1e6, gain, args.ppm, args.rec_dir, args.device,
+                           prefix="own", save=args.save_iq)
+    # сигнал лежит в записи на -offset Гц от центра (SDR настроен на сигнал + offset)
+    decoder = LiveDecoder(shift_hz=-recorder.offset_hz,
+                          log_path=os.path.join(args.rec_dir, "own_messages.txt"), verbose=args.verbose)
+    recorder.add_sink(decoder.feed)
+    print(f"Режим: свой сигнал, {freq:.4f} МГц, усиление {gain} дБ; "
+          f"запись IQ в файл: {'да' if args.save_iq else 'нет (--save-iq)'}; "
+          f"принятые сообщения дублируются в {args.rec_dir}/own_messages.txt")
+
+    az_axis, el_axis, az_switch, el_switch = make_axes()
+    app = OwnApp(az_axis, el_axis, recorder, decoder, az_switch, el_switch)
+    try:
+        app.rx_start()
+        print(HELP_OWN)
+        if args.cal:
+            app.calibrate()
+        app.run()
+    except KeyboardInterrupt:
+        print("\nАварийная остановка.")
+    finally:
+        app.rx_stop()
+        az_axis.stop()
+        el_axis.stop()
+        if app.moved or args.cal:
+            print(f"Последнее положение антенны: az {az_axis.pos:.1f}°, el {el_axis.pos:.1f}° "
+                  f"(при следующем запуске выполните 'cal' или поставьте её на север и вертикально вверх!)")
+        GPIO.cleanup()
+
+
 def main():
     satellites = load_satellites()
     ap = argparse.ArgumentParser(description="Слежение антенны за спутником и запись сигнала RTL-SDR")
@@ -627,7 +827,13 @@ def main():
     ap.add_argument("--norad", type=int, help="NORAD ID любого другого спутника (вместо --sat)")
     ap.add_argument("--tle", help="файл с TLE (по умолчанию tle_<NORAD>.tle)")
     ap.add_argument("--freq", type=float, help="частота приёма, МГц (по умолчанию из каталога)")
-    ap.add_argument("--gain", type=float, default=SDR_GAIN_DB, help="усиление RTL-SDR, дБ (-1 = авто)")
+    ap.add_argument("--own", action="store_true",
+                    help="режим 'свой сигнал': принять и расшифровать передачу Pico + CC1101 (433.92 МГц)")
+    ap.add_argument("--save-iq", action="store_true", help="в режиме --own дополнительно писать IQ в файл .cu8")
+    ap.add_argument("-v", "--verbose", action="store_true", help="в режиме --own печатать каждый принятый пакет")
+    ap.add_argument("--gain", type=float, default=None,
+                    help=f"усиление RTL-SDR, дБ (-1 = авто); по умолчанию {SDR_GAIN_DB:g} для спутника, "
+                         f"{OWN_GAIN_DB:g} для --own")
     ap.add_argument("--ppm", type=int, default=0, help="поправка частоты RTL-SDR, ppm")
     ap.add_argument("--device", type=int, default=0, help="номер RTL-SDR (если их несколько)")
     ap.add_argument("--rec-dir", default=REC_DIR, help="папка для записей")
@@ -639,9 +845,15 @@ def main():
     args = ap.parse_args()
     if args.sat and args.norad is not None:
         ap.error("укажите либо --sat, либо --norad")
+    if args.own and (args.sat or args.norad is not None):
+        ap.error("--own нельзя сочетать с --sat/--norad")
 
     if GPIO is None:
         sys.exit("Не найдены RPi.GPIO / rpi_hardware_pwm — запускайте на Raspberry Pi.")
+
+    if choose_mode(args) == "own":
+        run_own(args)
+        return
 
     target = choose_satellite(args, satellites)
     tle_path = args.tle or f"tle_{target['norad']}.tle"
@@ -673,19 +885,15 @@ def main():
 
     recorder = None
     if not args.no_rec:
-        recorder = SdrRecorder(target["freq_mhz"] * 1e6, args.gain, args.ppm,
+        gain = args.gain if args.gain is not None else SDR_GAIN_DB
+        recorder = SdrRecorder(target["freq_mhz"] * 1e6, gain, args.ppm,
                                args.rec_dir, args.device, prefix=target["prefix"])
         if shutil.which("rtl_sdr") is None:
             print("!!! не найден rtl_sdr — запись работать не будет (sudo apt install rtl-sdr)")
         else:
             print(f"Запись IQ (.cu8): {target['freq_mhz']:.4f} МГц, папка {args.rec_dir}/")
 
-    GPIO.setmode(GPIO.BCM)
-    az_axis = Axis("Азимут", Stepper("Двигатель 1", **AZ_MOTOR), AZ_GEAR, AZ_INVERT,
-                   AZ_MIN_DEG, AZ_MAX_DEG, AZ_HOME_DEG)
-    el_axis = Axis("Высота", Stepper("Двигатель 2", **EL_MOTOR), EL_GEAR, EL_INVERT,
-                   EL_MIN_DEG, EL_MAX_DEG, EL_HOME_DEG)
-    az_switch, el_switch = Switch(**AZ_SWITCH), Switch(**EL_SWITCH)
+    az_axis, el_axis, az_switch, el_switch = make_axes()
 
     app = App(Tracker(ts, sat, observer, AZ_MIN_DEG, AZ_MAX_DEG), az_axis, el_axis,
               tle_path, target["norad"], recorder, args.auto_min_el, az_switch, el_switch)

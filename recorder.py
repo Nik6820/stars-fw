@@ -29,16 +29,22 @@ IQ_OFFSET_HZ = 60000
 
 
 class SdrRecorder:
-    """Запускает rtl_sdr и пишет IQ в файл (в отдельном потоке)."""
+    """Запускает rtl_sdr и пишет IQ в файл (в отдельном потоке).
+
+    save=False: файл .cu8 не пишется, поток IQ идёт только "потребителям" (add_sink) -
+    например, живому декодеру cc1101_decoder.LiveDecoder. Потребители вызываются из потока
+    чтения rtl_sdr и обязаны не блокироваться."""
 
     def __init__(self, freq_hz, gain, ppm=0, out_dir=REC_DIR, device=0, prefix="sat",
-                 offset_hz=IQ_OFFSET_HZ):
+                 offset_hz=IQ_OFFSET_HZ, save=True):
         self.freq_hz, self.gain, self.ppm = int(freq_hz), gain, ppm      # freq_hz - частота СИГНАЛА
         self.offset_hz = int(offset_hz)
         if abs(self.offset_hz) > 0.4 * IQ_RATE:
             raise ValueError(f"смещение {self.offset_hz} Гц слишком велико для полосы {IQ_RATE} Гц "
                              f"(не больше {int(0.4 * IQ_RATE)} Гц)")
         self.prefix = prefix
+        self.save = save
+        self.sinks = []                 # потребители потока IQ: f(bytes)
         self.out_dir, self.device = out_dir, device
         self.proc = None
         self.thread = None
@@ -51,6 +57,10 @@ class SdrRecorder:
     @property
     def active(self):
         return self.proc is not None
+
+    def add_sink(self, fn):
+        # fn(chunk: bytes) вызывается для каждого прочитанного блока IQ (параллельно записи в файл)
+        self.sinks.append(fn)
 
     @property
     def tune_hz(self):
@@ -89,27 +99,39 @@ class SdrRecorder:
         with open(self.base + ".txt", "w") as f:
             f.write(f"start_utc={stamp}\nsat={self.prefix}\nmode=iq\nfreq_hz={self.tune_hz}\n"
                     f"signal_freq_hz={self.freq_hz}\noffset_hz={self.offset_hz}\n"
-                    f"sample_rate={IQ_RATE}\n"
+                    f"sample_rate={IQ_RATE}\nsave_iq={int(self.save)}\n"
                     f"gain={self.gain}\nppm={self.ppm}\ncmd={' '.join(cmd)}\n")
 
         # процесс передаётся потоку аргументом, чтобы stop() (self.proc = None) не ломал чтение
         self.thread = threading.Thread(target=self._pump, args=(self.proc,), daemon=True)
         self.thread.start()
         off = f", смещение {self.offset_hz / 1e3:+.1f} кГц" if self.offset_hz else ""
-        print(f"Запись начата: {self.path} ({self.freq_hz / 1e6:.4f} МГц{off})")
+        what = f"Запись начата: {self.path}" if self.save else "Приём начат (без записи IQ в файл)"
+        print(f"{what} ({self.freq_hz / 1e6:.4f} МГц{off})")
         return True
 
     def _pump(self, proc):
+        out = None
         try:
-            with open(self.path, "wb") as out:
-                while not self._stop.is_set():
-                    chunk = proc.stdout.read(16384)
-                    if not chunk:
-                        break
+            if self.save:
+                out = open(self.path, "wb")
+            while not self._stop.is_set():
+                chunk = proc.stdout.read(16384)
+                if not chunk:
+                    break
+                if out:
                     out.write(chunk)
-                    self.bytes_written += len(chunk)
+                self.bytes_written += len(chunk)
+                for sink in self.sinks:
+                    try:
+                        sink(chunk)
+                    except Exception as e:
+                        print(f"!!! ошибка обработчика потока IQ: {e}")
         except Exception as e:
             print(f"!!! ошибка записи: {e}")
+        finally:
+            if out:
+                out.close()
 
     def stop(self):
         if not self.active:
@@ -125,10 +147,11 @@ class SdrRecorder:
             self.thread.join(timeout=3)
         if self._log:
             self._log.close()
-        print(f"Запись остановлена: {self.path} ({self.bytes_written / 1e6:.1f} МБ)")
+        print(f"{'Запись остановлена: ' + self.path if self.save else 'Приём остановлен'} "
+              f"({self.bytes_written / 1e6:.1f} МБ)")
         if self.bytes_written == 0:
-            print("!!! файл пустой - смотрите .log рядом с записью (RTL-SDR занят/не найден?)")
-        else:
+            print("!!! данных нет - смотрите .log рядом с записью (RTL-SDR занят/не найден?)")
+        elif self.save:
             # маркер для decoder.py: файл дописан, можно обрабатывать
             open(self.base + ".done", "w").close()
 
