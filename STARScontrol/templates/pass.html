@@ -1,0 +1,134 @@
+
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>{{ p.name }} — STARS Control</title>
+    <link rel="stylesheet"
+          href="{{ url_for('static', filename='style.css') }}">
+</head>
+
+<body>
+    <nav class="sidebar">
+        <h2>STARS CONTROL</h2>
+        <a href="/">Антенна</a>
+        <a href="/passes">Пролёты</a>
+    </nav>
+
+    <main class="dashboard detail-page">
+
+        <div class="detail-header">
+            <div>
+                <p class="detail-eyebrow">STARS CONTROL / ПРОЛЁТ</p>
+                <h1>{{ p.name }}</h1>
+                <p class="detail-subtitle">NORAD {{ p.norad }}</p>
+            </div>
+
+            <a href="/passes" class="detail-back">
+                ← К списку пролётов
+            </a>
+        </div>
+
+        <div class="detail-layout">
+
+            <div class="detail-information">
+
+                <section class="detail-stats">
+                    <div class="detail-stat">
+                        <span>Максимальный угол</span>
+                        <strong class="detail-accent">
+                            {{ p.altitude }}°
+                        </strong>
+                    </div>
+
+                    <div class="detail-stat">
+                        <span>Продолжительность</span>
+                        <strong>{{ p.duration }}</strong>
+                        <small>минут</small>
+                    </div>
+                </section>
+
+                <section class="detail-panel">
+                    <h2>Время пролёта</h2>
+
+                    <div class="detail-timeline">
+                        <div>
+                            <span>Начало</span>
+                            <strong>{{ p.rise }}</strong>
+                        </div>
+
+                        <div>
+                            <span>Максимум</span>
+                            <strong class="detail-accent">
+                                {{ p.time }}
+                            </strong>
+                        </div>
+
+                        <div>
+                            <span>Конец</span>
+                            <strong>{{ p.set }}</strong>
+                        </div>
+                    </div>
+
+                    <div class="detail-timeline-line">
+                        <div class="detail-timeline-point"></div>
+                    </div>
+
+                    <p class="detail-note">
+                        Начало и конец определяются по углу
+                        {{ request.args.get("min_angle", 15) }}°
+                        над горизонтом.
+                    </p>
+                </section>
+
+                <section class="detail-panel">
+                    <h2>Параметры сеанса</h2>
+
+                    <div class="detail-property">
+                        <span>Спутник</span>
+                        <strong>{{ p.name }}</strong>
+                    </div>
+
+                    <div class="detail-property">
+                        <span>NORAD</span>
+                        <strong>{{ p.norad }}</strong>
+                    </div>
+
+                    <div class="detail-property">
+                        <span>Макс. угол места</span>
+                        <strong>{{ p.altitude }}°</strong>
+                    </div>
+
+                </section>
+            </div>
+
+            <section class="detail-panel detail-chart">
+                <div class="detail-chart-heading">
+                    <h2>Траектория спутника</h2>
+                    <span>Азимут и угол места</span>
+                </div>
+
+                <img src="data:image/png;base64,{{ plot }}"
+                     alt="Графики азимута и угла места спутника">
+
+                <p class="detail-note">
+                    Траектория рассчитана по орбитальным
+                    элементам спутника с помощью Skyfield.
+                </p>
+            </section>
+
+        </div>
+
+        <a href="/passes" class="detail-mobile-back">
+            ← Вернуться к пролётам
+        </a>
+
+    </main>
+
+    <nav class="bottom-nav">
+        <a href="/">Антенна</a>
+        <a href="/passes">Пролёты</a>
+    </nav>
+</body>
+</html>

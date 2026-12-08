@@ -1,0 +1,248 @@
+
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>Пролёты — STARS Control</title>
+    <link rel="stylesheet"
+          href="{{ url_for('static', filename='style.css') }}">
+</head>
+
+<body>
+    <nav class="sidebar">
+        <h2>STARS CONTROL</h2>
+        <a href="/">Антенна</a>
+        <a href="/passes" class="active">Пролёты</a>
+    </nav>
+
+    <main class="dashboard passes-page">
+
+        <header class="flight-header">
+            <div>
+                <p class="flight-eyebrow">STARS CONTROL / SATELLITES</p>
+                <h1>Пролёты спутников</h1>
+                <p class="flight-subtitle">
+                    Поиск и выбор сеансов сопровождения
+                </p>
+            </div>
+
+            <div class="flight-counter">
+                <strong>{{ catalog|length }}</strong>
+                <span>в каталоге</span>
+            </div>
+        </header>
+
+        {% if message %}
+            <div class="flight-message" role="status">
+                {{ message }}
+            </div>
+        {% endif %}
+
+        <section class="flight-panel">
+            <h2>Поиск пролётов</h2>
+
+            <form method="GET" action="/passes"
+                  class="flight-filter-form">
+
+                <label class="flight-field flight-satellite-field">
+                    <span>Спутник</span>
+                    <select name="norad">
+                        <option value="">Все спутники</option>
+
+                        {% for norad, data in catalog.items() %}
+                            <option value="{{ norad }}"
+                                {% if norad == selected_norad %}
+                                    selected
+                                {% endif %}>
+                                {{ data["OBJECT_NAME"] }}
+                            </option>
+                        {% endfor %}
+                    </select>
+                </label>
+
+                <label class="flight-field">
+                    <span>Минимальный угол, °</span>
+                    <input type="number"
+                           name="min_angle"
+                           value="{{ min_angle }}"
+                           min="0" max="85" step="1">
+                </label>
+
+                <label class="flight-field">
+                    <span>Период, часов</span>
+                    <input type="number"
+                           name="hours"
+                           value="{{ hours }}"
+                           min="1" max="96" step="1">
+                </label>
+
+                <button type="submit" class="flight-button flight-primary">
+                    Найти пролёты
+                </button>
+            </form>
+        </section>
+
+        <section class="flight-results">
+
+            <div class="flight-section-heading">
+                <h2>Подходящие пролёты</h2>
+                <span>Найдено: {{ passes|length }}</span>
+            </div>
+
+            {% if passes %}
+
+                <div class="flight-table-wrap">
+                    <table class="flight-table">
+                        <thead>
+                            <tr>
+                                <th>Спутник</th>
+                                <th>Начало</th>
+                                <th>Максимум</th>
+                                <th>Конец</th>
+                                <th>Макс. угол</th>
+                                <th>Длительность</th>
+                                <th></th>
+                            </tr>
+                        </thead>
+
+                        <tbody>
+                            {% for p in passes %}
+                                <tr>
+                                    <td>
+                                        <strong>{{ p.name }}</strong>
+                                        <small>NORAD {{ p.norad }}</small>
+                                    </td>
+                                    <td>{{ p.rise }}</td>
+                                    <td>{{ p.time }}</td>
+                                    <td>{{ p.set }}</td>
+                                    <td class="flight-angle">
+                                        {{ p.altitude }}°
+                                    </td>
+                                    <td>{{ p.duration }} мин</td>
+                                    <td>
+                                        <a class="flight-detail"
+                                           href="{{ url_for('pass_detail',
+                                               norad=p.norad,
+                                               peak=p.time_iso,
+                                               min_angle=min_angle,
+                                               hours=hours) }}">
+                                            Подробнее
+                                        </a>
+                                    </td>
+                                </tr>
+                            {% endfor %}
+                        </tbody>
+                    </table>
+                </div>
+
+                <div class="flight-mobile-list">
+                    {% for p in passes %}
+                        <article class="flight-pass-card">
+
+                            <div class="flight-pass-top">
+                                <div>
+                                    <h3>{{ p.name }}</h3>
+                                    <p>NORAD {{ p.norad }}</p>
+                                </div>
+
+                                <div class="flight-pass-angle">
+                                    <strong>{{ p.altitude }}°</strong>
+                                    <span>макс. угол</span>
+                                </div>
+                            </div>
+
+                            <div class="flight-pass-info">
+                                <div>
+                                    <span>Начало</span>
+                                    <strong>{{ p.rise }}</strong>
+                                </div>
+
+                                <div>
+                                    <span>Максимум</span>
+                                    <strong>{{ p.time }}</strong>
+                                </div>
+
+                                <div>
+                                    <span>Конец</span>
+                                    <strong>{{ p.set }}</strong>
+                                </div>
+
+                                <div>
+                                    <span>Длительность</span>
+                                    <strong>{{ p.duration }} мин</strong>
+                                </div>
+                            </div>
+
+                            <a class="flight-detail"
+                               href="{{ url_for('pass_detail',
+                                   norad=p.norad,
+                                   peak=p.time_iso,
+                                   min_angle=min_angle,
+                                   hours=hours) }}">
+                                Подробнее о пролёте
+                            </a>
+                        </article>
+                    {% endfor %}
+                </div>
+
+            {% else %}
+
+                <div class="flight-empty">
+                    Подходящих пролётов не найдено.
+                    Попробуй уменьшить минимальный угол
+                    или увеличить период поиска.
+                </div>
+
+            {% endif %}
+        </section>
+
+        <section class="flight-panel flight-catalog">
+            <h2>Каталог спутников</h2>
+
+            <div class="flight-catalog-grid">
+
+                <form method="POST" action="/add">
+                    <h3>Добавить спутник</h3>
+
+                    <label class="flight-field">
+                        <span>Номер NORAD</span>
+                        <input type="text"
+                               name="norad"
+                               placeholder="Например, 25544"
+                               inputmode="numeric"
+                               pattern="[0-9]+"
+                               required>
+                    </label>
+
+                    <button type="submit"
+                            class="flight-button flight-secondary">
+                        Добавить
+                    </button>
+                </form>
+
+                <form method="POST" action="/update">
+                    <h3>Орбитальные данные</h3>
+
+                    <p>
+                        Загрузить свежие орбитальные элементы
+                        всех сохранённых спутников.
+                    </p>
+
+                    <button type="submit"
+                            class="flight-button flight-secondary">
+                        Обновить орбиты
+                    </button>
+                </form>
+
+            </div>
+        </section>
+
+    </main>
+
+    <nav class="bottom-nav">
+        <a href="/">Антенна</a>
+        <a href="/passes">Пролёты</a>
+    </nav>
+</body>
+</html>

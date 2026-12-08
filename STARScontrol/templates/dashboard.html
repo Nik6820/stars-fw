@@ -1,0 +1,256 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>STARS Control</title>
+    <link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}">
+    <script src="{{ url_for('static', filename='dashboard.js') }}" defer></script>
+    <script src="{{ url_for('static', filename='controller_status.js') }}" defer></script>
+    <script src="{{ url_for('static', filename='controller_control.js') }}" defer></script>
+</head>
+<body>
+    <nav class="sidebar">
+        <h2>STARS CONTROL</h2>
+        <a href="/">Антенна</a>
+        <a href="/passes">Пролёты</a>
+    </nav>
+
+    <main class="dashboard">
+        <h1>Панель управления</h1>
+        {% if controller_simulation %}<p class="simulation-banner">СИМУЛЯЦИЯ — оборудование не подключено; все показания тестовые.</p>{% endif %}
+        <p class="status" id="antenna-status">Контроллер не подключён</p>
+
+        <section class="cards">
+            <article class="card">
+                <h3>Азимут</h3>
+                <p id="azimuth-value">{{ antenna.azimuth if antenna.azimuth is not none else "—" }}°</p>
+            </article>
+
+            <article class="card">
+                <h3>Угол места</h3>
+                <p id="elevation-value">{{ antenna.elevation if antenna.elevation is not none else "—" }}°</p>
+            </article>
+
+            <article class="card">
+                <h3>Режим</h3>
+                <p id="mode-value">{{ antenna.mode }}</p>
+            </article>
+
+            <article class="card">
+                <h3>Цель / источник</h3>
+                <p id="satellite-value">{{ antenna.satellite }}</p>
+            </article>
+        </section>
+
+        <div class="orientation-grid">
+    
+<section class="card">
+    <h2>Направление антенны</h2>
+
+    <div class="compass">
+        <span class="north">С</span>
+        <span class="east">В</span>
+        <span class="south">Ю</span>
+        <span class="west">З</span>
+
+        <div class="needle-holder" id="needle-holder">
+            <div class="needle"></div>
+        </div>
+        <div class="needle-holder target-holder" id="target-needle-holder">
+            <div class="needle target-needle"></div>
+        </div>
+
+        <div class="center-dot"></div>
+    </div>
+
+    <p class="compass-caption" id="compass-caption">
+        Нет данных о направлении
+    </p>
+</section>
+
+<section class="card">
+    <h2>Наклон антенны</h2>
+
+    <div class="tilt-view">
+        <div class="tilt-horizon"></div>
+        <div class="tilt-base"></div>
+
+        <div class="tilt-arm" id="tilt-arm">
+            <div class="tilt-head"></div>
+        </div>
+        <div class="tilt-arm target-tilt-arm" id="target-tilt-arm"></div>
+
+        <div class="tilt-pivot"></div>
+
+        <span class="tilt-zero">0°</span>
+        <span class="tilt-ninety">90°</span>
+        <span class="tilt-180">180°</span>
+    </div>
+
+    <p class="compass-caption" id="tilt-caption">
+        Нет данных об угле места
+</section>
+</div>
+
+<p class="compass-caption" id="position-note">Нет данных о положении</p>
+<p class="pointing-summary" id="pointing-error">
+    Ошибка наведения: —
+</p>
+
+<section class="card upcoming">
+    <h2>Ближайший пролёт</h2>
+
+    {% if next_pass %}
+        <h3>{{ next_pass.name }}</h3>
+
+        <div class="pass-info">
+            <p>Начало: {{ next_pass.rise }}</p>
+            <p>Макс. угол: {{ next_pass.altitude }}°</p>
+            <p>NORAD: {{ next_pass.norad }}</p>
+            <p>Длительность: {{ next_pass.duration }} мин</p>
+        </div>
+
+        <a class="pass-link"
+           href="{{ url_for('pass_detail',
+               norad=next_pass.norad,
+               peak=next_pass.time_iso,
+               min_angle=15,
+               hours=24) }}">
+            Посмотреть траекторию
+        </a>
+    {% else %}
+        <p>Подходящих пролётов за 24 часа не найдено.</p>
+    {% endif %}
+</section>
+
+        
+<section class="card controls">
+    <h2>Управление антенной</h2>
+
+    <form id="controller-start-form" class="control-start">
+        <h3>Запуск контроллера</h3>
+
+        <div class="control-fields">
+            <label>Режим работы
+                <select name="mode" id="controller-mode">
+                    <option value="sat">Сопровождение спутника</option>
+                    <option value="own">Свой сигнал (CC1101)</option>
+                </select>
+            </label>
+        </div>
+        <fieldset id="sat-fields" class="mode-fields">
+            <div class="control-fields">
+                <label>Спутник
+                    <select name="norad" required>
+                        {% for norad, data in catalog.items() %}
+                        <option value="{{ norad }}">{{ data["OBJECT_NAME"] }} ({{ norad }})</option>
+                        {% endfor %}
+                    </select>
+                </label>
+                <label>Частота, МГц (проверь частоту спутника)
+                    <input name="frequency" type="number" value="433" min="420" max="440" step="0.001" required>
+                </label>
+                <label>Широта, °<input name="latitude" type="number" value="55.93" min="-90" max="90" step="any" required></label>
+                <label>Долгота, °<input name="longitude" type="number" value="37.52" min="-180" max="180" step="any" required></label>
+                <label>Высота станции, м<input name="height" type="number" value="150" min="-500" max="9000" step="any" required></label>
+                <label>Мин. максимум автопролёта, °<input name="auto_min_el" type="number" value="30" min="0" max="90" step="any" required></label>
+            </div>
+            <label class="control-check"><input type="checkbox" name="record"> Сохранять IQ (.cu8)</label>
+            <label class="control-check"><input type="checkbox" name="auto"> Автоматическое сопровождение при запуске</label>
+        </fieldset>
+        <fieldset id="own-fields" class="mode-fields" hidden disabled>
+            <p class="control-note">Приём и декодирование Pico + CC1101 через RTL-SDR начинаются автоматически. Передачи с сайта нет.</p>
+            <div class="control-fields"><label>Частота приёма, МГц<input name="own_frequency" type="number" value="433.920" min="420" max="440" step="0.001" required></label></div>
+            <label class="control-check"><input type="checkbox" name="save_iq"> Дополнительно сохранять IQ (.cu8)</label>
+            <label class="control-check"><input type="checkbox" name="verbose"> Подробный журнал пакетов</label>
+        </fieldset>
+        <label class="control-check"><input type="checkbox" name="calibrate"> Калибровка обеих осей при запуске (только после проверки механики)</label>
+        <label class="control-check"><input type="checkbox" name="origin_confirmed" required> Подтверждаю исходное положение: истинный север, угол места 90° (вертикально вверх)</label>
+        <p class="control-note">При калибровке программные пределы отключены. Проверь концевики, свободный ход и аппаратный STOP. Не оставляй установку без присмотра.</p>
+        <button type="submit" id="controller-start">
+            Запустить stars-fw
+        </button>
+    </form>
+
+    <h3>Команды управления</h3>
+
+    <div class="remote-button-grid">
+        <button type="button" data-controller-action="track" data-mode="sat">Начать сопровождение</button>
+        <button type="button" data-controller-action="stop_tracking" data-mode="sat">Остановить сопровождение / прервать калибровку</button>
+        <button type="button" data-controller-action="auto" data-mode="sat">Автоматический режим ВКЛ/ВЫКЛ</button>
+        <button type="button" data-controller-action="preposition" data-mode="sat">Предварительное наведение</button>
+        <button type="button" data-controller-action="next_passes" data-mode="sat">Ближайшие пролёты</button>
+        <button type="button" data-controller-action="update_tle" data-mode="sat">Обновить TLE</button>
+        <button type="button" data-controller-action="toggle_record" data-mode="sat">Запись ВКЛ/ВЫКЛ</button>
+        <button type="button" data-controller-action="rx_start" data-mode="own" hidden>Начать приём</button>
+        <button type="button" data-controller-action="rx_stop" data-mode="own" hidden>Остановить приём / прервать калибровку</button>
+        <button type="button" data-controller-action="last" data-mode="own" hidden>Последние сообщения</button>
+        <button type="button" data-controller-action="calibrate">Калибровка обеих осей</button>
+        <button type="button" data-controller-action="calibrate_az">Калибровка азимута</button>
+        <button type="button" data-controller-action="calibrate_el">Калибровка угла места</button>
+        <button type="button" data-controller-action="home">Вернуть домой (0°, 90°)</button>
+        <button type="button" data-controller-action="quit">Штатное завершение (возврат домой)</button>
+    </div>
+    <p class="control-note">Остановка сопровождения или приёма не является остановкой ручного наведения. Для остановки процесса используй красную кнопку; для безопасности необходим физический STOP.</p>
+
+    <form id="controller-goto-form" class="control-goto">
+        <h3>Ручное наведение</h3>
+
+        <div class="control-fields">
+            <label>
+                Азимут, °
+                <input name="azimuth" type="number"
+                       min="-360" max="360" step="0.1"
+                       value="90" required>
+            </label>
+
+            <label>
+                Угол места, °
+                <input name="elevation" type="number"
+                       min="0" max="180" step="0.1"
+                       value="90" required>
+            </label>
+        </div>
+
+        <button type="submit">Навести антенну</button>
+    </form>
+
+    <button type="button" class="stop" id="controller-emergency">
+        АВАРИЙНЫЙ STOP — SIGINT (программный)
+    </button>
+
+    <p id="controller-feedback" role="status"></p>
+</section>
+
+    
+    <section class="card controller-panel">
+        <h2>Контроллер stars-fw</h2>
+
+        <p id="controller-status">
+            Проверка состояния...
+        </p>
+
+        <p id="controller-telemetry">
+            Нет данных телеметрии
+        </p>
+
+        <p id="controller-calibration" class="control-note"></p>
+        <section id="rx-panel" class="rx-panel" hidden>
+            <h3>Приём собственного сигнала</h3>
+            <p id="rx-status" class="control-note"></p>
+            <p id="rx-stats" class="control-note"></p>
+            <div id="rx-messages"></div>
+        </section>
+        <h3>Журнал контроллера</h3>
+        <pre id="controller-log">Сообщений пока нет</pre>
+    </section>
+
+    </main>
+
+    <nav class="bottom-nav">
+        <a href="/">Антенна</a>
+        <a href="/passes">Пролёты</a>
+    </nav>
+</body>
+</html>
